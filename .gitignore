@@ -1,0 +1,27 @@
+# レンズデータと履歴（設計データを含むため、公開しない）
+/library/
+*.db
+*.db-*
+*.zos
+*.zmx
+*.zda
+*.seq
+*.len
+*.xlsx
+*.pptx
+*.potx
+
+# このPCだけの設定と記録
+lens_viewer_dir.txt
+error.log
+
+# 一時ファイル
+*.tmp
+*.lock
+__pycache__/
+*.pyc
+
+# OS・同期ソフト
+desktop.ini
+Thumbs.db
+.dropbox*
