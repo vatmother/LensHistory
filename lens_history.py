@@ -17,9 +17,9 @@ os.environ['PATH'] = os.path.join(sys.prefix, 'Library', 'bin') + os.pathsep + o
 from PyQt5.QtCore import QAbstractTableModel, QItemSelectionModel, QModelIndex, QPointF, QRectF, Qt, QThread, QTimer, pyqtSignal
 from PyQt5.QtGui import QBrush, QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPolygonF
 from PyQt5.QtWidgets import (
-    QAbstractItemView, QAction, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
+    QAbstractItemView, QAction, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout, QHeaderView,
     QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressDialog, QPushButton, QRadioButton, QSplitter,
-    QStyledItemDelegate, QTableView, QTableWidget, QTableWidgetItem, QTabWidget, QTextBrowser, QVBoxLayout, QWidget)
+    QStyledItemDelegate, QTableView, QTableWidget, QTableWidgetItem, QTabWidget, QTextBrowser, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 import lensdata
 import link
@@ -331,20 +331,33 @@ class Delegate(QStyledItemDelegate):
 
 # ---------------------------------------------------------------- ダイアログ
 class FolderDialog(QDialog):
-    def __init__(self, main, path):
+    """フォルダーの登録と、登録した内容の変更。now: 今の設定（変更のとき）"""
+    def __init__(self, main, path, now=None):
         super().__init__(main)
-        self.setWindowTitle('フォルダーを登録')
+        self.setWindowTitle('登録フォルダーの設定' if now else 'フォルダーを登録')
         self.store, self.path = main.store, path
         self.sub, self.pattern, self.count = QCheckBox('サブフォルダーも含める'), QLineEdit('*'), QLabel()
-        self.sub.setChecked(True)
+        self.sub.setChecked(bool(now['recursive']) if now else True)
+        self.pattern.setText(now['pattern'] if now else '*')
+        self.keep = now['exclude'] if now else []       # 最初に外しておくフォルダー
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(['記録するフォルダー', 'レンズファイル'])
+        self.tree.setMinimumSize(520, 280)
+        self.tree.header().setStretchLastSection(False)
+        self.tree.header().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.tree.header().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.tree.itemChanged.connect(self._checked)
+        self.note = QLabel('チェックを外したフォルダーは、その中のフォルダーも含めて記録しません。\nあとから増えたフォルダーは記録します。')
         self.pattern.setToolTip('例: lens_*.seq   複数なら ; で区切ります')
         form = QFormLayout(self)
         form.addRow('フォルダー', QLabel(path))
-        form.addRow('', self.sub)
         form.addRow('対象のファイル名', self.pattern)
+        form.addRow('', self.sub)
+        form.addRow('除外の設定', self.tree)
+        form.addRow('', self.note)
         form.addRow('', self.count)
         self.box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        self.box.button(QDialogButtonBox.Ok).setText('登録')
+        self.box.button(QDialogButtonBox.Ok).setText('変更' if now else '登録')
         self.box.button(QDialogButtonBox.Cancel).setText('キャンセル')
         self.box.accepted.connect(self.accept)
         self.box.rejected.connect(self.reject)
@@ -357,14 +370,81 @@ class FolderDialog(QDialog):
         self.refresh()
 
     def refresh(self):
+        if self.tree.topLevelItemCount():
+            self.keep = self.exclude()
         QApplication.setOverrideCursor(Qt.WaitCursor)
         end = time.time() + 5
         try:
-            n = len(self.store.walk(self.path, self.sub.isChecked(), self.pattern.text(), lambda: time.time() > end))
+            files = self.store.walk(self.path, self.sub.isChecked(), self.pattern.text(), lambda: time.time() > end)
         finally:
             QApplication.restoreOverrideCursor()
-        self.count.setText('%d個%sのレンズファイルが対象になります。' % (n, '以上' if time.time() > end else '') + (
-            '\n数が多いので、最適化の途中経過やモンテカルロのログが\n混ざっていないか確認してください。ファイル名で絞り込めます。' if n > 300 else ''))
+        self.partial = time.time() > end
+        self.files = [os.path.relpath(os.path.dirname(f[0]), self.path) for f in files]
+        self._fill()
+        self._count()
+
+    def _fill(self):
+        """レンズファイルのあるフォルダーと、今除外しているフォルダーを木にする。"""
+        self.tree.blockSignals(True)
+        self.tree.clear()
+        items, total = {}, {}
+        for d in self.files:
+            while d not in ('', '.'):
+                total[d] = total.get(d, 0) + 1
+                d = os.path.dirname(d)
+        off = {st.key(os.path.join(self.path, e)) for e in self.keep}
+
+        def item(d):
+            if d not in items:
+                up = os.path.dirname(d)
+                parent = item(up) if up else self.tree.invisibleRootItem()
+                items[d] = i = QTreeWidgetItem(parent, [os.path.basename(d), '%d個' % total.get(d, 0)])
+                i.setData(0, Qt.UserRole, d)
+                i.setTextAlignment(1, Qt.AlignRight | Qt.AlignVCenter)
+                out = st.key(os.path.join(self.path, d)) in off or up and items[up].checkState(0) == Qt.Unchecked
+                i.setCheckState(0, Qt.Unchecked if out else Qt.Checked)
+            return items[d]
+        have = {st.key(d) for d in total}
+        for d in sorted(list(total) + [e for e in self.keep if st.key(e) not in have], key=str.lower):
+            item(d)
+        self.tree.expandAll()
+        self.tree.blockSignals(False)
+        for w in (self.tree, self.note):
+            w.setVisible(self.sub.isChecked())
+            self.layout().labelForField(w).setVisible(self.sub.isChecked()) if self.layout().labelForField(w) else None
+
+    def _checked(self, i, column):
+        """外すと中のフォルダーも外し、付けると上のフォルダーも付ける。"""
+        self.tree.blockSignals(True)
+        todo, state = [i], i.checkState(0)
+        while todo:
+            q = todo.pop()
+            q.setCheckState(0, state)
+            todo += [q.child(k) for k in range(q.childCount())]
+        while state == Qt.Checked and i.parent():
+            i = i.parent()
+            i.setCheckState(0, state)
+        self.tree.blockSignals(False)
+        self._count()
+
+    def exclude(self):
+        """除外するフォルダー（登録するフォルダーから見たパス）。上のフォルダーを外していれば、その中は書かない。"""
+        out, todo = [], [self.tree.invisibleRootItem()]
+        while todo:
+            q = todo.pop()
+            for i in (q.child(k) for k in range(q.childCount())):
+                if i.checkState(0) == Qt.Unchecked:
+                    out.append(i.data(0, Qt.UserRole))
+                else:
+                    todo.append(i)
+        return sorted(out, key=str.lower)
+
+    def _count(self):
+        off = self.exclude()
+        n = sum(not any((d + os.sep).startswith(e + os.sep) for e in off) for d in self.files)
+        self.count.setText('%d個%sのレンズファイルが対象になります。' % (n, '以上' if self.partial else '') + (
+            '（除外 %d個）' % (len(self.files) - n) if n < len(self.files) else '') + (
+            '\n数が多いので、最適化の途中経過やモンテカルロのログが\n混ざっていないか確認してください。ファイル名かフォルダーで絞り込めます。' if n > 300 else ''))
 
 
 class ConditionDialog(QDialog):
@@ -850,6 +930,7 @@ class MainWindow(QMainWindow):
         self.folders = QListWidget()
         self.folders.setContextMenuPolicy(Qt.CustomContextMenu)
         self.folders.customContextMenuRequested.connect(self._folder_menu)
+        self.folders.itemDoubleClicked.connect(lambda i: self.edit_folder(i.data(Qt.UserRole)))
         self.folders.setMaximumHeight(170)
         left = QWidget()
         v = QVBoxLayout(left)
@@ -1025,9 +1106,11 @@ class MainWindow(QMainWindow):
         if not i:
             return
         m = QMenu(self)
-        opened, removed = m.addAction('エクスプローラーで開く'), m.addAction('監視をやめる（記録した版は残します）')
+        change, opened, removed = m.addAction('設定を変更（除外するフォルダーなど）…'), m.addAction('エクスプローラーで開く'), m.addAction('監視をやめる（記録した版は残します）')
         a = m.exec_(self.folders.viewport().mapToGlobal(pos))
-        if a is opened:
+        if a is change:
+            self.edit_folder(i.data(Qt.UserRole))
+        elif a is opened:
             try:
                 os.startfile(i.toolTip().splitlines()[0])
             except OSError as e:
@@ -1045,11 +1128,27 @@ class MainWindow(QMainWindow):
             return
         path = os.path.normpath(path)
         self.store.set('last_dir', path)
+        same = [f['id'] for f in self.store.folders(self.pid) if st.key(f['path']) == st.key(path)]
+        if same:                                    # 登録済みなら、二重に登録せず設定を変える
+            return self.edit_folder(same[0])
         d = FolderDialog(self, path)
         if d.exec_() == QDialog.Accepted:
-            self.store.add_folder(self.pid, path, d.sub.isChecked(), d.pattern.text().strip())
+            self.store.add_folder(self.pid, path, d.sub.isChecked(), d.pattern.text().strip(), d.exclude())
             self.reload()
             self.watcher.wake.set()
+
+    def edit_folder(self, fid):
+        f = [f for f in self.store.folders() if f['id'] == fid][0]
+        d = FolderDialog(self, f['path'], f)
+        if d.exec_() != QDialog.Accepted:
+            return
+        left = self.store.update_folder(fid, d.sub.isChecked(), d.pattern.text().strip(), d.exclude())
+        if left and QMessageBox.question(self, '登録フォルダーの設定', '対象から外したファイルだけの版が%d個、すでに記録されています。\n一覧から隠しますか？\n\n'
+                                         '記録は消えません。「隠した版も表示」でいつでも見られます。\n（メモか状態を付けた版は、この数に含めず、そのまま残します）' % len(left)) == QMessageBox.Yes:
+            for v in left:
+                self.store.update(v, hidden=1)
+        self.reload()
+        self.watcher.wake.set()
 
     def pick_files(self, title):
         p, _ = QFileDialog.getOpenFileNames(self, title, self.store.get('last_dir', ''), FILTER)
@@ -1183,8 +1282,8 @@ class MainWindow(QMainWindow):
         self.folders.clear()
         for f in self.store.folders(self.pid) if self.pid else []:
             gone = not os.path.isdir(f['path'])
-            i = QListWidgetItem(('⚠ ' if gone else '') + os.path.basename(f['path']) + ('' if f['pattern'] == '*' else '  [%s]' % f['pattern']))
-            i.setToolTip(f['path'] + ('\nフォルダーが見つかりません' if gone else ''))
+            i = QListWidgetItem(('⚠ ' if gone else '') + os.path.basename(f['path']) + ('' if f['pattern'] == '*' else '  [%s]' % f['pattern']) + ('（除外 %d）' % len(f['exclude']) if f['exclude'] else ''))
+            i.setToolTip(f['path'] + ('\nフォルダーが見つかりません' if gone else '') + ''.join('\n除外: ' + e for e in f['exclude']) + '\n（ダブルクリックで設定を変更）')
             i.setData(Qt.UserRole, f['id'])
             self.folders.addItem(i)
         self.empty.setVisible(not rows)
@@ -1257,13 +1356,21 @@ class MainWindow(QMainWindow):
         if one:
             p = self.by_id.get(one['parent'])
             here = self.model.heads.get(one['id'], [])
-            t = ['<b>No.%d　%s</b>' % (one['no'], html.escape(one['name'])), when(one['time']),
+            t = ['<b>No.%d　%s</b>' % (one['no'], html.escape(one['name'])), '更新日時: ' + when(one['time']),
                  '元の版: ' + ('No.%d（%s）' % (p['no'], st.HOW[one['how']]) if p else st.HOW['root'])]
             old = [q for q in one['copies'] if not q['name'].lower().endswith('.zos') and not any(st.key(q['path']) == st.key(h) for h in here)]
             t += ['同じレンズの別ファイル: ' + html.escape(q['name']) for q in old[:2]]
-            t += ['今のファイル: ' + html.escape(q) for q in here[:3]] + (['ほか%d個' % (len(here) - 3)] if len(here) > 3 else [])
+            folders = self.store.folders(self.pid)
+            spots = sorted((st.place(folders, q) for q in here), key=lambda s: (s[1].count(os.sep), s[1].lower()))
+            roots = {r for r, _ in spots}
+            if here:
+                only = len(roots) == 1 and '' not in roots
+                t.append('この版と同じ内容のファイル: %d個%s' % (len(here), '（「%s」の中）' % html.escape(spots[0][0]) if only else ''))
+                n = len(here) if len(here) <= 5 else 4
+                t += ['　・' + html.escape(p if only or not r else os.path.join(r, p)) for r, p in spots[:n]] + (['　　ほか%d個' % (len(here) - n)] if len(here) > n else [])
+            self.info.setToolTip('\n'.join(here) if here else one['path'])
             if not here:
-                t.append('<span style="color:#666">今この内容のファイルはありません<br>記録した場所: %s</span>' % html.escape(one['path']))
+                t.append('<span style="color:#666">今この内容のファイルはありません<br>記録した場所: %s</span>' % html.escape(os.path.join(*st.place(folders, one['path']))))
             if one['doubt']:
                 t.append('<span style="color:#c62828">元の版の候補がほかにもあります。右クリックの「元の版を確認…」で選べます。</span>')
             lens = self.store.lens(one['sha'])
@@ -1273,6 +1380,7 @@ class MainWindow(QMainWindow):
                 t.append('<span style="color:#b3261e">計算エラー: %s</span>' % html.escape(self.link.failed[one['sha']]))
             self.info.setText('<br>'.join(t))
         else:
+            self.info.setToolTip('')
             self.info.setText('%d個の版を選択しています。' % len(s) if s else '版を選んでください。')
         a, b = self.pair()
         name = lambda v: 'No.%d %s' % (v['no'], v['name'])

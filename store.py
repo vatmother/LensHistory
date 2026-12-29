@@ -18,7 +18,7 @@ import lensdata
 SCHEMA = '''
 create table if not exists meta(key text primary key, value text);
 create table if not exists projects(id integer primary key, name text not null);
-create table if not exists folders(id integer primary key, project integer, path text, recursive integer, pattern text);
+create table if not exists folders(id integer primary key, project integer, path text, recursive integer, pattern text, exclude text default '[]');
 create table if not exists blobs(sha text primary key, ext text, size integer, data blob);
 create table if not exists lenses(sha text primary key, data blob, error text);
 create table if not exists versions(id integer primary key, project integer, no integer, sha text, name text, path text, time real,
@@ -62,6 +62,30 @@ def name_cost(old, new):
     return 1 - 0.5 * difflib.SequenceMatcher(None, a[0] + ''.join(a[2::2]), b[0] + ''.join(b[2::2])).ratio()
 
 
+def inside(path, folder):
+    return key(path).startswith(key(folder).rstrip('\\/') + os.sep)
+
+
+def name_patterns(text):
+    return [p.strip().lower() for p in re.split('[;,]', text or '*') if p.strip()] or ['*']
+
+
+def covers(folder, path):
+    """登録したフォルダーの設定で、このファイルが対象になるか"""
+    return (inside(path, folder['path']) and (folder['recursive'] or key(os.path.dirname(path)) == key(folder['path']))
+            and not any(inside(path, os.path.join(folder['path'], e)) for e in folder['exclude'])
+            and any(fnmatch.fnmatch(os.path.basename(path).lower(), p) for p in name_patterns(folder['pattern'])))
+
+
+def place(folders, path):
+    """登録したフォルダーから先のパス: (登録フォルダーの名前, その先)。登録フォルダーの外なら ('', 全体)"""
+    roots = [f['path'] for f in folders if inside(path, f['path'])]
+    if not roots:
+        return '', path
+    root = max(roots, key=len)
+    return os.path.basename(root) or root, os.path.relpath(path, root)
+
+
 def zmx_of(path):
     return os.path.splitext(path)[0] + '.zmx'
 
@@ -97,6 +121,10 @@ class Store:
         if 'doubt' not in [r['name'] for r in self.db.execute('pragma table_info(versions)')]:      # 前の版のLensHistoryで作った保管庫
             self.db.execute('alter table versions add column doubt integer default 0')
             self.db.commit()
+        if 'exclude' not in [r['name'] for r in self.db.execute('pragma table_info(folders)')]:
+            self.db.execute("alter table folders add column exclude text default '[]'")
+            self.db.commit()
+        self.rev = 0                        # 登録フォルダーの設定を変えるたびに増やす。走査中の古い設定で記録しないため
         self.cache = {}                     # {sha: レンズの辞書}
         self.feats = {}                     # {sha: 類似度用の配列}
         self.cores = {}                     # {sha: 形式によらないレンズの中身}
@@ -173,20 +201,39 @@ class Store:
                 self.db.execute('delete from %s where sha not in (select sha from versions union select sha from copies)' % t)
 
     def folders(self, pid=None):
-        return self.q('select * from folders' + (' where project=?' if pid else ''), *([pid] if pid else []))
+        """exclude は、登録したフォルダーから見た除外フォルダーのパスの一覧"""
+        rows = self.q('select * from folders' + (' where project=?' if pid else ''), *([pid] if pid else []))
+        return [dict(r, exclude=json.loads(r['exclude'] or '[]')) for r in rows]
 
-    def add_folder(self, pid, path, recursive=True, pattern='*'):
-        self.x('insert into folders(project,path,recursive,pattern) values(?,?,?,?)', pid, os.path.abspath(path), int(recursive), pattern or '*')
+    def add_folder(self, pid, path, recursive=True, pattern='*', exclude=()):
+        self.x('insert into folders(project,path,recursive,pattern,exclude) values(?,?,?,?,?)', pid, os.path.abspath(path), int(recursive), pattern or '*',
+               json.dumps(list(exclude), ensure_ascii=False))
+
+    def update_folder(self, fid, recursive, pattern, exclude):
+        """登録したフォルダーの設定を変え、対象から外れたファイルの監視をやめる。記録した版は残す。
+        戻り値: 外れた場所のファイルだけから記録した版のid（隠した版と、メモか状態のある版を除く）"""
+        with self.lock:
+            old = [f for f in self.folders() if f['id'] == fid][0]
+            self.rev += 1
+            self.x('update folders set recursive=?, pattern=?, exclude=? where id=?', int(recursive), pattern or '*', json.dumps(list(exclude), ensure_ascii=False), fid)
+            now = self.folders(old['project'])
+            gone = lambda p: covers(old, p) and not any(covers(f, p) for f in now)
+            for r in self.files(old['project']):
+                if gone(r['path']):
+                    self.x('delete from files where project=? and path=?', old['project'], r['path'])
+            live = {r['version'] for r in self.files(old['project'])}
+            return [v['id'] for v in self.versions(old['project']) if v['id'] not in live and not (v['hidden'] or v['memo'] or v['state'])
+                    and all(gone(m['path']) for m in [v] + v['copies'])]
 
     def remove_folder(self, fid):
         """監視をやめる。記録した版は残す。"""
         f = self.q('select * from folders where id=?', fid)[0]
         with self.lock, self.db:
+            self.rev += 1
             self.db.execute('delete from folders where id=?', (fid,))
             rest = [r for r in self.folders(f['project'])]
             for r in self.q('select path from files where project=?', f['project']):
-                inside = key(r['path']).startswith(key(f['path']).rstrip('\\/') + os.sep)
-                if inside and not any(key(r['path']).startswith(key(o['path']).rstrip('\\/') + os.sep) for o in rest):
+                if inside(r['path'], f['path']) and not any(covers(o, r['path']) for o in rest):
                     self.db.execute('delete from files where project=? and path=?', (f['project'], r['path']))
 
     # ------------------------------------------------------------------ 版
@@ -555,15 +602,16 @@ class Store:
         self.x('insert or replace into perf values(?,?,?,?)', sha, cond, config, json.dumps(data))
 
     # ------------------------------------------------------------------ 走査
-    def walk(self, path, recursive, pattern, stop=lambda: False):
+    def walk(self, path, recursive, pattern, stop=lambda: False, exclude=()):
         """フォルダーの中のレンズファイル: [(パス, 更新日時, サイズ)]"""
-        out, pats, todo = [], [p.strip().lower() for p in re.split('[;,]', pattern or '*') if p.strip()] or ['*'], [path]
+        out, pats, todo = [], name_patterns(pattern), [path]
+        skip = {key(self.folder)} | {key(os.path.join(path, e)) for e in exclude}
         while todo and not stop():
             try:
                 with os.scandir(todo.pop()) as it:
                     for e in it:
                         if e.is_dir(follow_symlinks=False):
-                            if recursive and key(e.path) != key(self.folder):
+                            if recursive and key(e.path) not in skip:
                                 todo.append(e.path)
                         elif os.path.splitext(e.name)[1].lower() in lensdata.EXTENSIONS and any(fnmatch.fnmatch(e.name.lower(), p) for p in pats):
                             s = e.stat()
@@ -574,12 +622,12 @@ class Store:
 
     def scan(self, progress=lambda done, total: None, stop=lambda: False):
         """登録したフォルダーとファイルを調べ、変わったものを記録する。戻り値: (新しい版のidの一覧, 何か変わったか, エラーの一覧)"""
-        new, changed, errors = [], False, []
+        new, changed, errors, rev = [], False, [], self.rev
         for pid in [p['id'] for p in self.q('select id from projects')]:
             known = {key(f['path']): f for f in self.files(pid)}
             found = {}
             for d in self.folders(pid):
-                for p, t, n in self.walk(d['path'], d['recursive'], d['pattern'], stop):
+                for p, t, n in self.walk(d['path'], d['recursive'], d['pattern'], stop, d['exclude']):
                     found[key(p)] = (p, t, n)
             for k, f in known.items():
                 if k not in found:
@@ -609,7 +657,10 @@ class Store:
                         data = f.read()
                     if len(data) != n or not data:
                         continue            # 書き込み中。次の回で読む
-                    vid, is_new = self.record(pid, p, data, t)
+                    with self.lock:
+                        if self.rev != rev:         # 走査中に設定が変わった。次の回でやり直す
+                            return new, changed, errors
+                        vid, is_new = self.record(pid, p, data, t)
                 except OSError as e:
                     errors.append('%s: %s' % (p, e.strerror))
                     continue
