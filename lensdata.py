@@ -397,12 +397,30 @@ def num(v, digits=7):
     return '∞' if abs(v) >= INF else '%.*g' % (digits, v)
 
 
-def nums(v, digits=7):
-    return ' / '.join(num(x, digits) for x in squeeze(v))
+def fixed(v, places=3):
+    """小数第 places 位までの表示。末尾の0は省く。"""
+    if v is None or isinstance(v, str) or abs(v) >= 1e7:
+        return num(v)
+    t = '%.*f' % (places, v)
+    t = t.rstrip('0').rstrip('.') if '.' in t else t
+    return '0' if t == '-0' else t
+
+
+def nums(v, places=3):
+    return ' / '.join(fixed(x, places) for x in squeeze(v))
+
+
+def differ(text, a, b):
+    """小数第3位までの (前, 後)。丸めると同じに見えるときだけ、違いが見える桁まで増やす。text(値, 桁数)"""
+    for d in (3, 4, 5, 6, 8, 10, 13):
+        x, y = text(a, d), text(b, d)
+        if x != y:
+            break
+    return x, y
 
 
 def radius(cv):
-    return '∞' if abs(cv) < 1e-14 else num(1 / cv)
+    return '∞' if abs(cv) < 1e-14 else fixed(1 / cv)
 
 
 def change(old, new):
@@ -410,12 +428,15 @@ def change(old, new):
 
 
 def change_num(a, b):
-    """違いが見える桁数で「前 → 後」を書く。"""
     a, b = (a, b) if isinstance(a, list) else ([a], [b])
-    for d in (5, 7, 9, 12, 16):
-        if nums(a, d) != nums(b, d):
-            break
-    return change(nums(a, d), nums(b, d))
+    return change(*differ(nums, a, b))
+
+
+def change_coef(k, a, b):
+    """非球面などの係数は桁が小さいので、有効数字4桁で書く。"""
+    if k in BREAK or k == '規格化半径':
+        return change_num(a, b)
+    return change(*next(((num(a, d), num(b, d)) for d in (4, 6, 9, 12) if num(a, d) != num(b, d)), (num(a, 16), num(b, 16))))
 
 
 def change_radius(a, b):
@@ -428,9 +449,9 @@ COLUMNS = ['R', 'D', '硝材', '有効径', 'K・非球面', 'その他']
 
 def cells(s):
     """1つの面の表示用の文字列（COLUMNSの順）"""
-    extra = (['K ' + num(s['conic'])] if s['conic'] else []) + ['%s %s' % (k, num(v, 5)) for k, v in sorted(s['coef'].items(), key=_order)]
+    extra = (['K ' + fixed(s['conic'])] if s['conic'] else []) + ['%s %s' % (k, fixed(v) if k in BREAK or k == '規格化半径' else num(v, 4)) for k, v in sorted(s['coef'].items(), key=_order)]
     other = [t for t in (s['type'], '絞り' if s['stop'] else '', '偏心' if s['dec'] else '', s['comment']) if t]
-    return [radius(s['cv']), nums(s['t']), s['glass'], num(s['semi'], 5), ', '.join(extra), ' '.join(other)]
+    return [radius(s['cv']), nums(s['t']), s['glass'], fixed(s['semi']), ', '.join(extra), ' '.join(other)]
 
 
 def _order(item):
@@ -443,7 +464,7 @@ def diff_surface(a, b, cross=False):
     def same(x, y, tol=1e-9, least=0.0):
         if not cross:
             return _same(x, y, tol)
-        x, y = (v if isinstance(v, list) else [v] for v in (x, y))
+        x, y = (squeeze(v) if isinstance(v, list) else [v] for v in (x, y))
         n = max(len(x), len(y))
         return len(x) in (1, n) and len(y) in (1, n) and all(abs(p - q) <= max(1e-6 * max(abs(p), abs(q)), least) for p, q in zip(x * (n // len(x)), y * (n // len(y))))
     d = {}
@@ -461,7 +482,7 @@ def diff_surface(a, b, cross=False):
     for k, _ in sorted(dict(a['coef'], **b['coef']).items(), key=_order):
         u, v = a['coef'].get(k, 0.0), b['coef'].get(k, 0.0)
         if not same(u, v):
-            t.append('%s %s' % (k, change_num(u, v)))
+            t.append('%s %s' % (k, change_coef(k, u, v)))
     if t:
         d['K・非球面'] = ', '.join(t)
     t = []
@@ -487,19 +508,19 @@ def diff_system(a, b):
             out.append((name, text(x), text(y)))
     if a['aperture'][0] == b['aperture'][0] or {a['aperture'][0], b['aperture'][0]} <= {'ImageSpaceFNum', 'pfno'}:
         if not same(a['aperture'][1], b['aperture'][1], 1e-6 if 'pfno' in (a['aperture'][0], b['aperture'][0]) else 1e-9):
-            out.append((APERTURES[b['aperture'][0]], nums(a['aperture'][1]), nums(b['aperture'][1])))
+            out.append((APERTURES[b['aperture'][0]],) + differ(nums, a['aperture'][1], b['aperture'][1]))
     else:
-        t = lambda q: '%s %s' % (APERTURES[q[0]], nums(q[1]))
-        out.append(('明るさ', t(a['aperture']), t(b['aperture'])))
+        t = lambda q, d: '%s %s' % (APERTURES[q[0]], nums(q[1], d))
+        out.append(('明るさ',) + differ(t, a['aperture'], b['aperture']))
     if a['configs'] != b['configs']:
         out.append(('ズームポジション', '%d' % a['configs'], '%d' % b['configs']))
     kind = lambda q: FIELD_NAMES.get(q['field_type'], q['field_type'])
-    text = lambda q: '%s %s' % (kind(q), ', '.join(nums(f[1]) if not any(f[0]) else '(%s, %s)' % (nums(f[0]), nums(f[1])) for f in q['fields']))
+    text = lambda q, d: '%s %s' % (kind(q), ', '.join(nums(f[1], d) if not any(f[0]) else '(%s, %s)' % (nums(f[0], d), nums(f[1], d)) for f in q['fields']))
     if a['field_type'] != b['field_type'] or not _same_rows(a['fields'], b['fields']):
-        out.append(('視野', text(a), text(b)))
+        out.append(('視野',) + differ(text, a, b))
     elif not _same_rows(a['vignetting'], b['vignetting']):
-        t = lambda q: ' ; '.join(', '.join(nums(v, 4) for v in f) for f in q['vignetting'])
-        out.append(('口径食係数', t(a), t(b)))
+        t = lambda q, d: ' ; '.join(', '.join(nums(v, d) for v in f) for f in q['vignetting'])
+        out.append(('口径食係数',) + differ(t, a, b))
     add('波長 (nm)', a['waves'], b['waves'], lambda v: ', '.join('%.6g' % (1000 * x) for x in v))
     add('波長の重み', a['weights'], b['weights'], lambda v: ', '.join('%g' % x for x in v))
     if a['primary'] != b['primary']:
@@ -509,7 +530,7 @@ def diff_system(a, b):
     for k in sorted(set(a['zoom']) | set(b['zoom'])):
         x, y = a['zoom'].get(k), b['zoom'].get(k)
         if x is None or y is None or not same(x, y):
-            out.append(('ズーム項目 ' + k, nums(x) if x else 'なし', nums(y) if y else 'なし'))
+            out.append(('ズーム項目 ' + k,) + differ(lambda v, d: nums(v, d) if v else 'なし', x, y))
     x, y = a.get('unread', []), b.get('unread', [])
     if x != y:
         only = lambda p, q: ' ; '.join(t for t in p if t not in q) or 'なし'

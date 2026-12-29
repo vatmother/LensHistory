@@ -106,6 +106,10 @@ class Store:
             for p in self.projects():
                 self.tidy(p['id'])
             self.set('grouping', 2)
+        if self.get('summary') != 2:        # 数値の桁数を変えたので、一覧の変更点も書き直す
+            for v in self.q('select id from versions'):
+                self.summarize(v['id'])
+            self.set('summary', 2)
 
     def _backup(self):
         if self.q('select 1 from versions limit 1'):
