@@ -6,12 +6,13 @@
 ## 必要なもの
 
 - Windows と Ansys Zemax OpticStudio（性能の計算と、LensViewerでの表示に使います）
-- **LensViewer**（同じ作者のレンズ評価ツール。**このリポジトリには含まれず、公開もしていません**。これがないと起動できません）
+- **LensViewer**（同じ作者のレンズ評価ツール。別のリポジトリで管理していて、**今は公開していません**。これがないと起動できません）
 - Python 3.7（Anaconda）と PyQt5、matplotlib、numpy、openpyxl。PowerPointへの出力には pywin32 と PowerPoint も必要です
 
 動作確認は、この組み合わせのAnacondaだけで行っています。`lens_history.bat` は `%USERPROFILE%\Anaconda3` のPythonを使うので、別の場所にある場合は書き換えてください。
 
-LensViewerは、`lens_viewer_dir.txt`、環境変数 `LENS_VIEWER_DIR`、隣のフォルダー（`..\LensViewer`）の順に探します。見つからなければ、起動時に場所を聞きます。
+LensViewerは、このフォルダーの隣に `LensViewer` という名前で置けば、設定なしで見つかります。
+`lens_viewer_dir.txt`、環境変数 `LENS_VIEWER_DIR`、隣のフォルダー（`..\LensViewer`）の順に探します。見つからなければ、起動時に場所を聞きます。
 
 ## 使い方
 
